@@ -1,0 +1,3 @@
+.game-venv/
+__pycache__/
+*.pyc
