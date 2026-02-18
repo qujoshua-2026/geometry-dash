@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Running the Game
 
 ```bash
-.game-venv/bin/python3.12 geometry_dash.py
+.game-venv/bin/python3 geometry_dash.py
 ```
 
 The virtual environment at `.game-venv/` has Pygame installed. There are no tests, linters, or build steps.
