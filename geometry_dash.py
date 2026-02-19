@@ -1,12 +1,703 @@
 #!/usr/bin/env python3
 """Geometry Dash — multiple levels with menu, high scores, and 6 game modes."""
 
+import array
 import json
 import math
 import os
 import random
+import struct
 import sys
 import pygame
+
+# ── Procedural Music ─────────────────────────────────────────────────────────
+
+SAMPLE_RATE = 44100
+MAX_AMP = 20000
+
+
+def _wave_sample(phase, waveform):
+    """Return a sample in [-1, 1] for the given phase (0-1) and waveform."""
+    if waveform == "square":
+        return 1.0 if phase < 0.5 else -1.0
+    elif waveform == "sawtooth":
+        return 2.0 * phase - 1.0
+    elif waveform == "triangle":
+        if phase < 0.25:
+            return 4.0 * phase
+        elif phase < 0.75:
+            return 2.0 - 4.0 * phase
+        else:
+            return -4.0 + 4.0 * phase
+    elif waveform == "noise":
+        # Deterministic noise based on phase quantized to steps
+        step = int(phase * 20) % 20
+        return ((step * 7 + 3) % 13) / 6.0 - 1.0
+    elif waveform == "pulse25":
+        return 1.0 if phase < 0.25 else -1.0
+    return 0.0
+
+
+# Note frequency lookup (built once)
+_NOTE_FREQS = {}
+_NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+for _oct in range(1, 8):
+    for _idx, _nm in enumerate(_NOTE_NAMES):
+        _midi = (_oct + 1) * 12 + _idx
+        _NOTE_FREQS[f"{_nm}{_oct}"] = 440.0 * (2.0 ** ((_midi - 69) / 12.0))
+
+
+def _render_track(notes, bpm, waveform, volume):
+    """Render a single track (melody/bass/arp) to a list of float samples."""
+    beat_dur = 60.0 / bpm
+    out = []
+    for note_name, beats in notes:
+        dur = beat_dur * beats
+        n = int(SAMPLE_RATE * dur)
+        if note_name == "R" or n == 0:
+            out.extend([0.0] * n)
+        else:
+            freq = _NOTE_FREQS.get(note_name, 440.0)
+            for i in range(n):
+                phase = (i * freq / SAMPLE_RATE) % 1.0
+                val = _wave_sample(phase, waveform) * volume
+                # Envelope: attack 2%, decay to 70% sustain, release last 10%
+                pos = i / n
+                if pos < 0.02:
+                    val *= pos / 0.02
+                elif pos < 0.1:
+                    val *= 1.0 - 0.3 * ((pos - 0.02) / 0.08)
+                elif pos > 0.9:
+                    val *= (1.0 - pos) / 0.1
+                else:
+                    val *= 0.7
+                out.append(val)
+    return out
+
+
+def _render_drum_track(pattern, bpm, beats_total):
+    """Render a percussion track. pattern: list of (beat_offset, drum_type) within a bar.
+    drum_type: 'kick', 'snare', 'hat'."""
+    beat_dur = 60.0 / bpm
+    total_samples = int(SAMPLE_RATE * beat_dur * beats_total)
+    out = [0.0] * total_samples
+    bar_beats = max(b for b, _ in pattern) + 1 if pattern else 4
+    # Determine bar length
+    bar_len = 4  # 4-beat bars
+
+    for bar_start_beat in range(0, beats_total, bar_len):
+        for beat_off, dtype in pattern:
+            hit_beat = bar_start_beat + beat_off
+            if hit_beat >= beats_total:
+                break
+            hit_sample = int(hit_beat * beat_dur * SAMPLE_RATE)
+            if dtype == "kick":
+                dur_s = int(0.08 * SAMPLE_RATE)
+                for i in range(min(dur_s, total_samples - hit_sample)):
+                    t = i / dur_s
+                    freq = 150 * (1.0 - t * 0.7)
+                    phase = (i * freq / SAMPLE_RATE) % 1.0
+                    val = _wave_sample(phase, "triangle") * 0.35 * (1.0 - t)
+                    out[hit_sample + i] += val
+            elif dtype == "snare":
+                dur_s = int(0.06 * SAMPLE_RATE)
+                for i in range(min(dur_s, total_samples - hit_sample)):
+                    t = i / dur_s
+                    val = _wave_sample((i * 200 / SAMPLE_RATE) % 1.0, "noise") * 0.2 * (1.0 - t)
+                    val += _wave_sample((i * 180 / SAMPLE_RATE) % 1.0, "triangle") * 0.1 * (1.0 - t)
+                    out[hit_sample + i] += val
+            elif dtype == "hat":
+                dur_s = int(0.025 * SAMPLE_RATE)
+                for i in range(min(dur_s, total_samples - hit_sample)):
+                    t = i / dur_s
+                    val = _wave_sample((i * 800 / SAMPLE_RATE) % 1.0, "noise") * 0.1 * (1.0 - t * t)
+                    out[hit_sample + i] += val
+    return out
+
+
+def _mix_to_sound(tracks, total_samples):
+    """Mix multiple float-sample tracks into a pygame Sound."""
+    samples = array.array("h")
+    for i in range(total_samples):
+        val = 0.0
+        for t in tracks:
+            if i < len(t):
+                val += t[i]
+        val = max(-1.0, min(1.0, val)) * MAX_AMP
+        samples.append(int(val))
+    return pygame.mixer.Sound(buffer=samples)
+
+
+def _count_beats(notes):
+    return sum(b for _, b in notes)
+
+
+def build_full_song(lead_notes, bass_notes, arp_notes, drum_pattern,
+                    bpm, lead_wf="square", bass_wf="triangle", arp_wf="pulse25",
+                    lead_vol=0.28, bass_vol=0.22, arp_vol=0.12):
+    """Build a multi-track chiptune song."""
+    beats = max(_count_beats(lead_notes), _count_beats(bass_notes), _count_beats(arp_notes))
+    beat_dur = 60.0 / bpm
+    total_samples = int(SAMPLE_RATE * beat_dur * beats)
+
+    lead_track = _render_track(lead_notes, bpm, lead_wf, lead_vol)
+    bass_track = _render_track(bass_notes, bpm, bass_wf, bass_vol)
+    arp_track = _render_track(arp_notes, bpm, arp_wf, arp_vol)
+    drum_track = _render_drum_track(drum_pattern, bpm, int(beats))
+
+    return _mix_to_sound([lead_track, bass_track, arp_track, drum_track], total_samples)
+
+
+def build_sfx_jump():
+    """Short rising blip for jump."""
+    samples = array.array("h")
+    dur = 0.08
+    n = int(SAMPLE_RATE * dur)
+    for i in range(n):
+        t = i / n
+        freq = 400 + t * 600
+        phase = (i * freq / SAMPLE_RATE) % 1.0
+        val = _wave_sample(phase, "square") * 0.2 * MAX_AMP * (1.0 - t)
+        samples.append(int(max(-32767, min(32767, val))))
+    return pygame.mixer.Sound(buffer=samples)
+
+
+def build_sfx_death():
+    """Descending buzz for death."""
+    samples = array.array("h")
+    dur = 0.3
+    n = int(SAMPLE_RATE * dur)
+    for i in range(n):
+        t = i / n
+        freq = 500 - t * 350
+        phase = (i * freq / SAMPLE_RATE) % 1.0
+        val = _wave_sample(phase, "sawtooth") * 0.25 * MAX_AMP * (1.0 - t)
+        samples.append(int(max(-32767, min(32767, val))))
+    return pygame.mixer.Sound(buffer=samples)
+
+
+# ── Song Definitions (multi-track) ──────────────────────────────────────────
+
+# Standard drum patterns
+_DRUMS_4ON = [(0, "kick"), (0.5, "hat"), (1, "snare"), (1.5, "hat"),
+              (2, "kick"), (2.5, "hat"), (3, "snare"), (3.5, "hat")]
+_DRUMS_DRIVING = [(0, "kick"), (0.5, "kick"), (1, "snare"), (1.5, "hat"),
+                  (2, "kick"), (2.5, "hat"), (3, "snare"), (3.5, "kick")]
+_DRUMS_FAST = [(0, "kick"), (0.5, "hat"), (1, "snare"), (1.5, "hat"),
+               (2, "kick"), (2.5, "kick"), (3, "snare"), (3.5, "hat")]
+_DRUMS_DEMON = [(0, "kick"), (0.25, "hat"), (0.5, "kick"), (0.75, "hat"),
+                (1, "snare"), (1.25, "hat"), (1.5, "kick"), (1.75, "hat"),
+                (2, "kick"), (2.25, "hat"), (2.5, "kick"), (2.75, "hat"),
+                (3, "snare"), (3.25, "hat"), (3.5, "kick"), (3.75, "hat")]
+
+
+def _song_stereo_dash():
+    """Level 1: Upbeat C major pop — 130 BPM. Catchy and simple."""
+    lead = [
+        # Verse (8 bars = 32 beats)
+        ("E5", 0.5), ("E5", 0.5), ("R", 0.5), ("E5", 0.5), ("R", 0.5), ("C5", 0.5), ("E5", 1),
+        ("G5", 2), ("R", 1), ("G4", 1),
+        ("C5", 1.5), ("R", 0.5), ("G4", 1), ("R", 1),
+        ("E4", 1.5), ("R", 0.5), ("A4", 1), ("B4", 1),
+        ("A#4", 0.5), ("A4", 1.5), ("G4", 0.5), ("E5", 0.5), ("G5", 0.5), ("A5", 1),
+        ("F5", 0.5), ("G5", 0.5), ("R", 0.5), ("E5", 0.5), ("C5", 0.5), ("D5", 0.5), ("B4", 1),
+        # Chorus
+        ("C5", 1), ("R", 0.5), ("G4", 0.5), ("E4", 2),
+        ("A4", 1), ("B4", 0.5), ("A4", 0.5), ("G4", 2),
+    ]
+    bass = [
+        ("C3", 1), ("C3", 1), ("G3", 1), ("G3", 1),
+        ("C3", 1), ("C3", 1), ("G3", 1), ("G3", 1),
+        ("A2", 1), ("A2", 1), ("E3", 1), ("E3", 1),
+        ("A2", 1), ("A2", 1), ("E3", 1), ("E3", 1),
+        ("F2", 1), ("F2", 1), ("C3", 1), ("C3", 1),
+        ("F2", 1), ("F2", 1), ("G2", 1), ("G2", 1),
+        ("C3", 1), ("C3", 1), ("G3", 1), ("G3", 1),
+        ("F2", 1), ("G2", 1), ("C3", 1), ("G2", 1),
+    ]
+    arp = [
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("C4", 0.5), ("A3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("C4", 0.5), ("A3", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("C4", 0.5), ("A3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("G3", 0.5), ("B3", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_4ON, 130, "square", "triangle", "pulse25")
+
+
+def _song_easy_rider():
+    """Level 2: Laid-back G major groove — 128 BPM."""
+    lead = [
+        ("D5", 1), ("B4", 0.5), ("G4", 0.5), ("A4", 1), ("B4", 1),
+        ("D5", 1), ("E5", 0.5), ("D5", 0.5), ("B4", 1), ("A4", 1),
+        ("G4", 1), ("A4", 0.5), ("B4", 0.5), ("D5", 1), ("B4", 1),
+        ("A4", 1.5), ("G4", 0.5), ("F#4", 1), ("G4", 1),
+        ("B4", 1), ("D5", 0.5), ("B4", 0.5), ("A4", 1), ("G4", 1),
+        ("E4", 1), ("G4", 0.5), ("A4", 0.5), ("B4", 1), ("D5", 1),
+        ("E5", 1), ("D5", 0.5), ("B4", 0.5), ("A4", 1), ("G4", 1),
+        ("G4", 2), ("R", 2),
+    ]
+    bass = [
+        ("G2", 1), ("G2", 1), ("D3", 1), ("D3", 1),
+        ("G2", 1), ("G2", 1), ("D3", 1), ("D3", 1),
+        ("E2", 1), ("E2", 1), ("B2", 1), ("B2", 1),
+        ("C3", 1), ("C3", 1), ("D3", 1), ("D3", 1),
+        ("G2", 1), ("G2", 1), ("D3", 1), ("D3", 1),
+        ("E2", 1), ("E2", 1), ("B2", 1), ("B2", 1),
+        ("C3", 1), ("C3", 1), ("D3", 1), ("D3", 1),
+        ("G2", 2), ("D3", 1), ("G2", 1),
+    ]
+    arp = [
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("C3", 0.5), ("E3", 0.5), ("G3", 0.5), ("E3", 0.5),
+        ("D3", 0.5), ("F#3", 0.5), ("A3", 0.5), ("F#3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("C3", 0.5), ("E3", 0.5), ("G3", 0.5), ("E3", 0.5),
+        ("D3", 0.5), ("F#3", 0.5), ("A3", 0.5), ("F#3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_4ON, 128, "triangle", "triangle", "pulse25")
+
+
+def _song_fingerdash():
+    """Level 3: Energetic E minor — 145 BPM."""
+    lead = [
+        ("E5", 0.5), ("R", 0.5), ("E5", 0.5), ("R", 0.5), ("G5", 1), ("F#5", 0.5), ("E5", 0.5),
+        ("D5", 0.5), ("E5", 0.5), ("G5", 1), ("A5", 1), ("G5", 1),
+        ("F#5", 0.5), ("E5", 0.5), ("D5", 0.5), ("E5", 0.5), ("B4", 1), ("D5", 1),
+        ("E5", 2), ("R", 1), ("D5", 1),
+        ("E5", 0.5), ("G5", 0.5), ("A5", 1), ("B5", 1), ("A5", 0.5), ("G5", 0.5),
+        ("F#5", 0.5), ("E5", 0.5), ("D5", 0.5), ("C5", 0.5), ("B4", 1), ("D5", 1),
+        ("E5", 1), ("G5", 0.5), ("E5", 0.5), ("D5", 1), ("B4", 1),
+        ("E5", 2), ("R", 2),
+    ]
+    bass = [
+        ("E2", 1), ("E2", 1), ("B2", 1), ("B2", 1),
+        ("C3", 1), ("C3", 1), ("D3", 1), ("D3", 1),
+        ("E2", 1), ("E2", 1), ("B2", 1), ("B2", 1),
+        ("A2", 1), ("A2", 1), ("B2", 1), ("B2", 1),
+        ("E2", 1), ("E2", 1), ("G2", 1), ("G2", 1),
+        ("A2", 1), ("A2", 1), ("B2", 1), ("B2", 1),
+        ("C3", 1), ("C3", 1), ("D3", 1), ("D3", 1),
+        ("E2", 1), ("E2", 1), ("E2", 1), ("E2", 1),
+    ]
+    arp = [
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("C3", 0.5), ("E3", 0.5), ("G3", 0.5), ("E3", 0.5),
+        ("D3", 0.5), ("F#3", 0.5), ("A3", 0.5), ("F#3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("D4", 0.5), ("F#4", 0.5), ("A4", 0.5), ("F#4", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_DRIVING, 145, "sawtooth", "triangle", "pulse25")
+
+
+def _song_gravity_flip():
+    """Level 4: Mysterious A minor — 142 BPM."""
+    lead = [
+        ("A4", 1), ("R", 0.5), ("C5", 0.5), ("E5", 1), ("D5", 1),
+        ("C5", 0.5), ("B4", 0.5), ("A4", 1), ("G4", 0.5), ("A4", 0.5), ("B4", 1),
+        ("C5", 1), ("E5", 0.5), ("D5", 0.5), ("C5", 0.5), ("B4", 0.5), ("A4", 1),
+        ("G4", 1), ("A4", 1), ("R", 2),
+        ("E5", 0.5), ("F5", 0.5), ("E5", 0.5), ("D5", 0.5), ("C5", 1), ("B4", 1),
+        ("A4", 0.5), ("G4", 0.5), ("F4", 0.5), ("G4", 0.5), ("A4", 1), ("C5", 1),
+        ("B4", 0.5), ("A4", 0.5), ("G4", 0.5), ("F4", 0.5), ("E4", 2),
+        ("A4", 2), ("R", 2),
+    ]
+    bass = [
+        ("A2", 1), ("A2", 1), ("E3", 1), ("E3", 1),
+        ("F2", 1), ("F2", 1), ("G2", 1), ("G2", 1),
+        ("A2", 1), ("A2", 1), ("E3", 1), ("E3", 1),
+        ("D3", 1), ("D3", 1), ("E3", 1), ("E3", 1),
+        ("A2", 1), ("A2", 1), ("G2", 1), ("G2", 1),
+        ("F2", 1), ("F2", 1), ("E2", 1), ("E2", 1),
+        ("D2", 1), ("D2", 1), ("E2", 1), ("E2", 1),
+        ("A2", 2), ("E2", 1), ("A2", 1),
+    ]
+    arp = [
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("C4", 0.5), ("A3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("C4", 0.5), ("A3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_DRIVING, 142,
+                           "sawtooth", "triangle", "pulse25")
+
+
+def _song_neon_rush():
+    """Level 5: Driving D minor — 150 BPM."""
+    lead = [
+        ("D5", 0.5), ("F5", 0.5), ("A5", 1), ("G5", 0.5), ("F5", 0.5), ("E5", 1),
+        ("D5", 0.5), ("E5", 0.5), ("F5", 1), ("A5", 1), ("G5", 1),
+        ("F5", 0.5), ("E5", 0.5), ("D5", 1), ("C5", 0.5), ("D5", 0.5), ("E5", 1),
+        ("F5", 1), ("E5", 0.5), ("D5", 0.5), ("C5", 2),
+        ("D5", 0.5), ("R", 0.5), ("D5", 0.5), ("F5", 0.5), ("G5", 1), ("A5", 1),
+        ("G5", 0.5), ("F5", 0.5), ("E5", 0.5), ("D5", 0.5), ("C5", 1), ("D5", 1),
+        ("A5", 1), ("G5", 0.5), ("F5", 0.5), ("E5", 1), ("D5", 1),
+        ("D5", 2), ("R", 2),
+    ]
+    bass = [
+        ("D2", 1), ("D2", 1), ("A2", 1), ("A2", 1),
+        ("B2", 1), ("B2", 1), ("F2", 1), ("F2", 1),
+        ("G2", 1), ("G2", 1), ("A2", 1), ("A2", 1),
+        ("B2", 1), ("B2", 1), ("C3", 1), ("C3", 1),
+        ("D2", 1), ("D2", 1), ("A2", 1), ("A2", 1),
+        ("B2", 1), ("B2", 1), ("G2", 1), ("G2", 1),
+        ("F2", 1), ("F2", 1), ("A2", 1), ("A2", 1),
+        ("D2", 2), ("A2", 1), ("D2", 1),
+    ]
+    arp = [
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("B2", 0.5), ("D3", 0.5), ("F3", 0.5), ("D3", 0.5),
+        ("C3", 0.5), ("E3", 0.5), ("G3", 0.5), ("E3", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F4", 0.5), ("D4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("F3", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("A3", 0.5), ("C4", 0.5),
+        ("D3", 0.5), ("F3", 0.5), ("A3", 0.5), ("D3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_DRIVING, 150,
+                           "sawtooth", "triangle", "pulse25")
+
+
+def _song_neon_voltage():
+    """Level 6: Intense E minor shred — 160 BPM."""
+    lead = [
+        ("E5", 0.5), ("F#5", 0.5), ("G5", 0.5), ("A5", 0.5), ("B5", 1), ("A5", 0.5), ("G5", 0.5),
+        ("F#5", 0.5), ("E5", 0.5), ("D5", 0.5), ("E5", 0.5), ("F#5", 1), ("E5", 1),
+        ("G5", 0.5), ("A5", 0.5), ("B5", 1), ("A5", 0.5), ("G5", 0.5), ("F#5", 1),
+        ("E5", 1), ("D5", 0.5), ("E5", 0.5), ("F#5", 2),
+        ("B5", 0.5), ("A5", 0.5), ("G5", 0.5), ("F#5", 0.5), ("E5", 1), ("D5", 1),
+        ("E5", 0.5), ("G5", 0.5), ("F#5", 0.5), ("E5", 0.5), ("D5", 1), ("B4", 1),
+        ("E5", 1), ("D5", 0.5), ("B4", 0.5), ("A4", 1), ("B4", 1),
+        ("E5", 2), ("R", 2),
+    ]
+    bass = [
+        ("E2", 1), ("E2", 1), ("B2", 1), ("B2", 1),
+        ("A2", 1), ("A2", 1), ("B2", 1), ("B2", 1),
+        ("E2", 1), ("E2", 1), ("C3", 1), ("C3", 1),
+        ("D3", 1), ("D3", 1), ("B2", 1), ("B2", 1),
+        ("E2", 1), ("E2", 1), ("G2", 1), ("G2", 1),
+        ("A2", 1), ("A2", 1), ("B2", 1), ("B2", 1),
+        ("C3", 1), ("C3", 1), ("D3", 1), ("D3", 1),
+        ("E2", 1), ("E2", 1), ("E2", 1), ("E2", 1),
+    ]
+    arp = [
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("D4", 0.5), ("F#4", 0.5), ("A4", 0.5), ("F#4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("D4", 0.5), ("F#4", 0.5), ("A4", 0.5), ("F#4", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_FAST, 160,
+                           "sawtooth", "triangle", "pulse25")
+
+
+def _song_wavebreaker():
+    """Level 7: Aggressive A minor — 165 BPM."""
+    lead = [
+        ("A4", 0.5), ("R", 0.5), ("A4", 0.5), ("C5", 0.5), ("E5", 1), ("D5", 0.5), ("C5", 0.5),
+        ("B4", 0.5), ("C5", 0.5), ("D5", 1), ("E5", 1), ("C5", 1),
+        ("A4", 0.5), ("B4", 0.5), ("C5", 0.5), ("D5", 0.5), ("E5", 1), ("G5", 1),
+        ("F5", 0.5), ("E5", 0.5), ("D5", 0.5), ("C5", 0.5), ("B4", 2),
+        ("E5", 0.5), ("R", 0.5), ("E5", 0.5), ("D5", 0.5), ("C5", 1), ("B4", 1),
+        ("A4", 0.5), ("B4", 0.5), ("C5", 1), ("D5", 1), ("E5", 1),
+        ("C5", 0.5), ("B4", 0.5), ("A4", 1), ("G4", 0.5), ("A4", 0.5), ("B4", 1),
+        ("A4", 2), ("R", 2),
+    ]
+    bass = [
+        ("A2", 1), ("A2", 1), ("E3", 1), ("E3", 1),
+        ("F2", 1), ("F2", 1), ("G2", 1), ("G2", 1),
+        ("A2", 1), ("A2", 1), ("C3", 1), ("C3", 1),
+        ("D3", 1), ("D3", 1), ("E3", 1), ("E3", 1),
+        ("A2", 1), ("A2", 1), ("G2", 1), ("G2", 1),
+        ("F2", 1), ("F2", 1), ("E2", 1), ("E2", 1),
+        ("F2", 1), ("F2", 1), ("G2", 1), ("G2", 1),
+        ("A2", 2), ("E2", 1), ("A2", 1),
+    ]
+    arp = [
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("C4", 0.5), ("A3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("D4", 0.5), ("F4", 0.5), ("A4", 0.5), ("F4", 0.5),
+        ("E4", 0.5), ("G#4", 0.5), ("B4", 0.5), ("G#4", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("C4", 0.5), ("A3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("C4", 0.5), ("A3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("A3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_FAST, 165,
+                           "square", "triangle", "pulse25")
+
+
+def _song_cosmic_storm():
+    """Level 8: Frantic F# minor — 170 BPM."""
+    lead = [
+        ("F#5", 0.5), ("G#5", 0.5), ("A5", 0.5), ("B5", 0.5),
+        ("C#6", 1), ("B5", 0.5), ("A5", 0.5),
+        ("G#5", 0.5), ("F#5", 0.5), ("E5", 0.5), ("F#5", 0.5), ("G#5", 1), ("F#5", 1),
+        ("A5", 0.5), ("B5", 0.5), ("C#6", 1), ("B5", 0.5), ("A5", 0.5), ("G#5", 1),
+        ("F#5", 1), ("E5", 0.5), ("D5", 0.5), ("C#5", 2),
+        ("F#5", 0.5), ("R", 0.5), ("F#5", 0.5), ("A5", 0.5), ("B5", 1), ("C#6", 1),
+        ("B5", 0.5), ("A5", 0.5), ("G#5", 0.5), ("F#5", 0.5), ("E5", 1), ("F#5", 1),
+        ("A5", 0.5), ("G#5", 0.5), ("F#5", 1), ("E5", 0.5), ("D5", 0.5), ("C#5", 1),
+        ("F#5", 2), ("R", 2),
+    ]
+    bass = [
+        ("F#2", 1), ("F#2", 1), ("C#3", 1), ("C#3", 1),
+        ("D3", 1), ("D3", 1), ("E3", 1), ("E3", 1),
+        ("F#2", 1), ("F#2", 1), ("A2", 1), ("A2", 1),
+        ("B2", 1), ("B2", 1), ("C#3", 1), ("C#3", 1),
+        ("F#2", 1), ("F#2", 1), ("E2", 1), ("E2", 1),
+        ("D2", 1), ("D2", 1), ("C#2", 1), ("C#2", 1),
+        ("D2", 1), ("D2", 1), ("E2", 1), ("E2", 1),
+        ("F#2", 2), ("C#2", 1), ("F#2", 1),
+    ]
+    arp = [
+        ("F#3", 0.5), ("A3", 0.5), ("C#4", 0.5), ("A3", 0.5),
+        ("F#3", 0.5), ("A3", 0.5), ("C#4", 0.5), ("A3", 0.5),
+        ("D3", 0.5), ("F#3", 0.5), ("A3", 0.5), ("F#3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("F#3", 0.5), ("A3", 0.5), ("C#4", 0.5), ("A3", 0.5),
+        ("A3", 0.5), ("C#4", 0.5), ("E4", 0.5), ("C#4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("C#4", 0.5), ("E#4", 0.5), ("G#4", 0.5), ("E#4", 0.5),
+        ("F#3", 0.5), ("A3", 0.5), ("C#4", 0.5), ("A3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("D3", 0.5), ("F#3", 0.5), ("A3", 0.5), ("F#3", 0.5),
+        ("C#3", 0.5), ("E#3", 0.5), ("G#3", 0.5), ("E#3", 0.5),
+        ("D3", 0.5), ("F#3", 0.5), ("A3", 0.5), ("F#3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("F#3", 0.5), ("A3", 0.5), ("C#4", 0.5), ("A3", 0.5),
+        ("F#3", 0.5), ("A3", 0.5), ("C#4", 0.5), ("F#3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_FAST, 170,
+                           "square", "sawtooth", "pulse25")
+
+
+def _song_mode_madness():
+    """Level 9: Chaotic B minor — 175 BPM."""
+    lead = [
+        ("B4", 0.5), ("D5", 0.5), ("F#5", 0.5), ("A5", 0.5),
+        ("B5", 1), ("A5", 0.5), ("F#5", 0.5),
+        ("G5", 0.5), ("F#5", 0.5), ("E5", 0.5), ("D5", 0.5), ("C#5", 1), ("D5", 1),
+        ("F#5", 0.5), ("G5", 0.5), ("A5", 1), ("B5", 1), ("A5", 0.5), ("G5", 0.5),
+        ("F#5", 0.5), ("E5", 0.5), ("D5", 0.5), ("C#5", 0.5), ("B4", 2),
+        ("D5", 0.5), ("F#5", 0.5), ("A5", 0.5), ("B5", 0.5), ("A5", 1), ("G5", 1),
+        ("F#5", 0.5), ("E5", 0.5), ("D5", 0.5), ("E5", 0.5), ("F#5", 1), ("A5", 1),
+        ("G5", 0.5), ("F#5", 0.5), ("E5", 0.5), ("D5", 0.5), ("C#5", 1), ("B4", 1),
+        ("B4", 2), ("R", 2),
+    ]
+    bass = [
+        ("B1", 1), ("B1", 1), ("F#2", 1), ("F#2", 1),
+        ("G2", 1), ("G2", 1), ("A2", 1), ("A2", 1),
+        ("B1", 1), ("B1", 1), ("D2", 1), ("D2", 1),
+        ("E2", 1), ("E2", 1), ("F#2", 1), ("F#2", 1),
+        ("B1", 1), ("B1", 1), ("A2", 1), ("A2", 1),
+        ("G2", 1), ("G2", 1), ("F#2", 1), ("F#2", 1),
+        ("E2", 1), ("E2", 1), ("F#2", 1), ("F#2", 1),
+        ("B1", 2), ("F#2", 1), ("B1", 1),
+    ]
+    arp = [
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C#4", 0.5), ("E4", 0.5), ("C#4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("D4", 0.5), ("F#4", 0.5), ("A4", 0.5), ("F#4", 0.5),
+        ("E4", 0.5), ("G4", 0.5), ("B4", 0.5), ("G4", 0.5),
+        ("F#4", 0.5), ("A#4", 0.5), ("C#5", 0.5), ("A#4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("A3", 0.5), ("C#4", 0.5), ("E4", 0.5), ("C#4", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("F#3", 0.5), ("A#3", 0.5), ("C#4", 0.5), ("A#3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("F#3", 0.5), ("A#3", 0.5), ("C#4", 0.5), ("A#3", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("B3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_FAST, 175,
+                           "square", "sawtooth", "pulse25")
+
+
+def _song_inferno():
+    """Level 10: Relentless E minor thrash — 180 BPM."""
+    lead = [
+        ("E5", 0.5), ("G5", 0.5), ("B5", 0.5), ("E6", 0.5),
+        ("D6", 0.5), ("B5", 0.5), ("G5", 0.5), ("F#5", 0.5),
+        ("E5", 0.5), ("F#5", 0.5), ("G5", 0.5), ("A5", 0.5), ("B5", 1), ("A5", 1),
+        ("G5", 0.5), ("A5", 0.5), ("B5", 1), ("D6", 1), ("B5", 0.5), ("A5", 0.5),
+        ("G5", 0.5), ("F#5", 0.5), ("E5", 0.5), ("D5", 0.5), ("C5", 2),
+        ("E5", 0.5), ("R", 0.5), ("G5", 0.5), ("B5", 0.5), ("D6", 1), ("C6", 1),
+        ("B5", 0.5), ("A5", 0.5), ("G5", 0.5), ("F#5", 0.5), ("E5", 1), ("G5", 1),
+        ("A5", 0.5), ("G5", 0.5), ("F#5", 0.5), ("E5", 0.5), ("D5", 1), ("E5", 1),
+        ("E5", 2), ("R", 2),
+    ]
+    bass = [
+        ("E2", 0.5), ("E2", 0.5), ("E2", 0.5), ("E2", 0.5),
+        ("B2", 0.5), ("B2", 0.5), ("B2", 0.5), ("B2", 0.5),
+        ("C3", 0.5), ("C3", 0.5), ("C3", 0.5), ("C3", 0.5),
+        ("D3", 0.5), ("D3", 0.5), ("D3", 0.5), ("D3", 0.5),
+        ("E2", 0.5), ("E2", 0.5), ("E2", 0.5), ("E2", 0.5),
+        ("G2", 0.5), ("G2", 0.5), ("A2", 0.5), ("A2", 0.5),
+        ("B2", 0.5), ("B2", 0.5), ("B2", 0.5), ("B2", 0.5),
+        ("C3", 0.5), ("C3", 0.5), ("C3", 0.5), ("C3", 0.5),
+        ("E2", 0.5), ("E2", 0.5), ("G2", 0.5), ("G2", 0.5),
+        ("A2", 0.5), ("A2", 0.5), ("B2", 0.5), ("B2", 0.5),
+        ("C3", 0.5), ("C3", 0.5), ("D3", 0.5), ("D3", 0.5),
+        ("E2", 0.5), ("E2", 0.5), ("E2", 0.5), ("E2", 0.5),
+    ]
+    arp = [
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("C3", 0.5), ("E3", 0.5), ("G3", 0.5), ("E3", 0.5),
+        ("D3", 0.5), ("F#3", 0.5), ("A3", 0.5), ("F#3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("G3", 0.5), ("B3", 0.5), ("D4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("B3", 0.5), ("D4", 0.5), ("F#4", 0.5), ("D4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G4", 0.5), ("E4", 0.5),
+        ("D4", 0.5), ("F#4", 0.5), ("A4", 0.5), ("F#4", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("G3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("B3", 0.5), ("D4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("D4", 0.5), ("F#4", 0.5),
+        ("E3", 0.5), ("G3", 0.5), ("B3", 0.5), ("E3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_DEMON, 180,
+                           "square", "sawtooth", "pulse25")
+
+
+def _song_demon_flight():
+    """Level 11: Chromatic demon nightmare — 190 BPM."""
+    lead = [
+        # Chromatic ascent + descent
+        ("E5", 0.5), ("F5", 0.5), ("F#5", 0.5), ("G5", 0.5),
+        ("G#5", 0.5), ("A5", 0.5), ("A#5", 0.5), ("B5", 0.5),
+        ("C6", 1), ("B5", 0.5), ("A#5", 0.5), ("A5", 0.5), ("G#5", 0.5), ("G5", 1),
+        ("F#5", 0.5), ("F5", 0.5), ("E5", 0.5), ("D#5", 0.5),
+        ("D5", 0.5), ("C#5", 0.5), ("C5", 0.5), ("B4", 0.5),
+        # Intense melody
+        ("E5", 0.5), ("G#5", 0.5), ("B5", 1), ("A5", 0.5), ("G#5", 0.5),
+        ("E5", 0.5), ("F5", 0.5), ("G#5", 1), ("A5", 1), ("G#5", 0.5), ("E5", 0.5),
+        ("D5", 0.5), ("E5", 0.5), ("G#5", 0.5), ("B5", 0.5), ("A5", 1), ("G#5", 1),
+        ("E5", 0.5), ("F5", 0.5), ("G#5", 0.5), ("A5", 0.5), ("B5", 1), ("E5", 1),
+        ("E5", 2), ("R", 2),
+    ]
+    bass = [
+        ("E2", 0.5), ("E2", 0.5), ("E2", 0.5), ("E2", 0.5),
+        ("E2", 0.5), ("E2", 0.5), ("E2", 0.5), ("E2", 0.5),
+        ("A2", 0.5), ("A2", 0.5), ("A2", 0.5), ("A2", 0.5),
+        ("B2", 0.5), ("B2", 0.5), ("B2", 0.5), ("B2", 0.5),
+        ("C3", 0.5), ("C3", 0.5), ("B2", 0.5), ("B2", 0.5),
+        ("A2", 0.5), ("A2", 0.5), ("G#2", 0.5), ("G#2", 0.5),
+        ("E2", 0.5), ("E2", 0.5), ("F2", 0.5), ("F2", 0.5),
+        ("G#2", 0.5), ("G#2", 0.5), ("A2", 0.5), ("A2", 0.5),
+        ("E2", 0.5), ("E2", 0.5), ("G#2", 0.5), ("G#2", 0.5),
+        ("A2", 0.5), ("A2", 0.5), ("B2", 0.5), ("B2", 0.5),
+        ("E2", 0.5), ("E2", 0.5), ("F2", 0.5), ("F2", 0.5),
+        ("G#2", 0.5), ("G#2", 0.5), ("A2", 0.5), ("A2", 0.5),
+        ("B2", 0.5), ("B2", 0.5), ("E2", 0.5), ("E2", 0.5),
+        ("E2", 1), ("E2", 1), ("E2", 1), ("E2", 1),
+    ]
+    arp = [
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("B3", 0.5), ("D#4", 0.5), ("F#4", 0.5), ("D#4", 0.5),
+        ("C4", 0.5), ("E4", 0.5), ("G#4", 0.5), ("E4", 0.5),
+        ("B3", 0.5), ("D#4", 0.5), ("G#3", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("G#3", 0.5), ("B3", 0.5), ("E4", 0.5), ("B3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("G#3", 0.5), ("B3", 0.5), ("E4", 0.5), ("B3", 0.5),
+        ("A3", 0.5), ("C4", 0.5), ("E4", 0.5), ("C4", 0.5),
+        ("B3", 0.5), ("D#4", 0.5), ("F#4", 0.5), ("D#4", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("G#3", 0.5),
+        ("F3", 0.5), ("A3", 0.5), ("G#3", 0.5), ("B3", 0.5),
+        ("B3", 0.5), ("E4", 0.5), ("G#3", 0.5), ("B3", 0.5),
+        ("E3", 0.5), ("G#3", 0.5), ("B3", 0.5), ("E3", 0.5),
+    ]
+    return build_full_song(lead, bass, arp, _DRUMS_DEMON, 190,
+                           "square", "sawtooth", "pulse25")
+
+
+SONG_BUILDERS = [
+    _song_stereo_dash, _song_easy_rider, _song_fingerdash,
+    _song_gravity_flip, _song_neon_rush, _song_neon_voltage,
+    _song_wavebreaker, _song_cosmic_storm, _song_mode_madness,
+    _song_inferno, _song_demon_flight,
+]
+
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -1094,6 +1785,7 @@ def save_scores(scores):
 
 class Game:
     def __init__(self):
+        pygame.mixer.pre_init(SAMPLE_RATE, -16, 1, 512)
         pygame.init()
         self.screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
         pygame.display.set_caption("Geometry Dash")
@@ -1116,6 +1808,14 @@ class Game:
             br = random.choice([1, 1, 2])
             pygame.draw.circle(self.bg_surface, STAR_COL, (sx, sy), br)
 
+        # Build procedural music for each level
+        self.songs = []
+        for sb in SONG_BUILDERS:
+            self.songs.append(sb())
+        self.sfx_jump = build_sfx_jump()
+        self.sfx_death = build_sfx_death()
+        self.current_music = None  # currently playing Sound channel
+
         self.scores = load_scores()
         self.state = "menu"
         self.selected_level = 0
@@ -1123,6 +1823,20 @@ class Game:
         self.attempt = 1
         self.level_data = None
         self.death_particles = []
+
+        # No music on menu
+
+    def _play_music(self, sound):
+        """Stop current music and play new sound on loop."""
+        if self.current_music is not None:
+            self.current_music.stop()
+        self.current_music = sound.play(loops=-1)
+
+    def _stop_music(self):
+        """Stop current music."""
+        if self.current_music is not None:
+            self.current_music.stop()
+            self.current_music = None
 
     # ── Menu ──────────────────────────────────────────────────────────────
 
@@ -1256,6 +1970,7 @@ class Game:
         self.level_end = lvl["end_col"] * TILE
         self.attempt = 1
         self.state = "playing"
+        self._play_music(self.songs[idx])
         self.reset_level()
 
     def reset_level(self):
@@ -1285,29 +2000,36 @@ class Game:
                 if ev.key == pygame.K_ESCAPE:
                     self.save_progress()
                     self.state = "menu"
+                    self._stop_music()
                     return True
                 if self.game_over or self.victory:
                     if ev.key in (pygame.K_SPACE, pygame.K_UP, pygame.K_w, pygame.K_r):
                         if self.victory:
                             self.save_progress()
                             self.state = "menu"
+                            self._stop_music()
                         else:
                             self.attempt += 1
+                            self._play_music(self.songs[self.current_level_idx])
                             self.reset_level()
                 else:
                     if ev.key in (pygame.K_SPACE, pygame.K_UP, pygame.K_w):
                         self.player.jump()
+                        self.sfx_jump.play()
                         self.pressed = True
             if ev.type == pygame.MOUSEBUTTONDOWN:
                 if self.game_over or self.victory:
                     if self.victory:
                         self.save_progress()
                         self.state = "menu"
+                        self._stop_music()
                     else:
                         self.attempt += 1
+                        self._play_music(self.songs[self.current_level_idx])
                         self.reset_level()
                 else:
                     self.player.jump()
+                    self.sfx_jump.play()
                     self.pressed = True
         return True
 
@@ -1372,6 +2094,7 @@ class Game:
 
         if self.scroll >= self.level_end:
             self.victory = True
+            self._stop_music()
             self.save_progress()
             return
 
@@ -1384,6 +2107,7 @@ class Game:
                 sr.x = int(sx) + (sr.x - sp.x)
                 if pr.colliderect(sr):
                     self.spawn_death_particles()
+                    self.sfx_death.play()
                     self.game_over = True
                     self.save_progress()
                     return
@@ -1395,6 +2119,7 @@ class Game:
                     # Allow top-landing (player feet near block top)
                     if self.player.y + PLAYER_SIZE > b.y + 6:
                         self.spawn_death_particles()
+                        self.sfx_death.play()
                         self.game_over = True
                         self.save_progress()
                         return
@@ -1402,6 +2127,7 @@ class Game:
             for b in sblocks:
                 if pr.colliderect(b.get_rect()):
                     self.spawn_death_particles()
+                    self.sfx_death.play()
                     self.game_over = True
                     self.save_progress()
                     return
@@ -1409,6 +2135,7 @@ class Game:
             for b in sblocks:
                 if pr.colliderect(b.get_rect()):
                     self.spawn_death_particles()
+                    self.sfx_death.play()
                     self.game_over = True
                     self.save_progress()
                     return
@@ -1456,6 +2183,7 @@ class Game:
 
         if self.player.dead:
             self.spawn_death_particles()
+            self.sfx_death.play()
             self.game_over = True
             self.save_progress()
 
