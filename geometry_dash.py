@@ -1812,8 +1812,6 @@ class Game:
         self.songs = []
         for sb in SONG_BUILDERS:
             self.songs.append(sb())
-        self.sfx_jump = build_sfx_jump()
-        self.sfx_death = build_sfx_death()
         self.current_music = None  # currently playing Sound channel
 
         self.scores = load_scores()
@@ -1823,6 +1821,7 @@ class Game:
         self.attempt = 1
         self.level_data = None
         self.death_particles = []
+        self.muted = False
 
         # No music on menu
 
@@ -1831,12 +1830,22 @@ class Game:
         if self.current_music is not None:
             self.current_music.stop()
         self.current_music = sound.play(loops=-1)
+        if self.muted and self.current_music is not None:
+            self.current_music.pause()
 
     def _stop_music(self):
         """Stop current music."""
         if self.current_music is not None:
             self.current_music.stop()
             self.current_music = None
+
+    def _toggle_mute(self):
+        self.muted = not self.muted
+        if self.current_music is not None:
+            if self.muted:
+                self.current_music.pause()
+            else:
+                self.current_music.unpause()
 
     # ── Menu ──────────────────────────────────────────────────────────────
 
@@ -1851,8 +1860,13 @@ class Game:
         title = self.font_title.render("GEOMETRY DASH", True, SCORE_COL)
         self.screen.blit(title, (SCREEN_WIDTH // 2 - title.get_width() // 2, 20))
 
-        sub = self.font_xs.render("Arrow keys to select  |  ENTER to play  |  ESC to quit", True, (150, 130, 180))
+        sub = self.font_xs.render("Arrow keys to select  |  ENTER to play  |  M to mute  |  ESC to quit", True, (150, 130, 180))
         self.screen.blit(sub, (SCREEN_WIDTH // 2 - sub.get_width() // 2, 78))
+
+        music_text = "MUSIC: OFF" if self.muted else "MUSIC: ON"
+        music_col = (200, 80, 80) if self.muted else (0, 220, 120)
+        mute_label = self.font_sm.render(music_text, True, music_col)
+        self.screen.blit(mute_label, (SCREEN_WIDTH - mute_label.get_width() - 16, 12))
 
         card_w = 150
         card_h = 240
@@ -1937,6 +1951,8 @@ class Game:
             if ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
                     return False
+                if ev.key == pygame.K_m:
+                    self._toggle_mute()
                 if ev.key in (pygame.K_LEFT, pygame.K_a):
                     self.selected_level = (self.selected_level - 1) % len(LEVELS)
                 if ev.key in (pygame.K_RIGHT, pygame.K_d):
@@ -2002,6 +2018,8 @@ class Game:
                     self.state = "menu"
                     self._stop_music()
                     return True
+                if ev.key == pygame.K_m:
+                    self._toggle_mute()
                 if self.game_over or self.victory:
                     if ev.key in (pygame.K_SPACE, pygame.K_UP, pygame.K_w, pygame.K_r):
                         if self.victory:
@@ -2015,7 +2033,6 @@ class Game:
                 else:
                     if ev.key in (pygame.K_SPACE, pygame.K_UP, pygame.K_w):
                         self.player.jump()
-                        self.sfx_jump.play()
                         self.pressed = True
             if ev.type == pygame.MOUSEBUTTONDOWN:
                 if self.game_over or self.victory:
@@ -2029,7 +2046,6 @@ class Game:
                         self.reset_level()
                 else:
                     self.player.jump()
-                    self.sfx_jump.play()
                     self.pressed = True
         return True
 
@@ -2107,7 +2123,6 @@ class Game:
                 sr.x = int(sx) + (sr.x - sp.x)
                 if pr.colliderect(sr):
                     self.spawn_death_particles()
-                    self.sfx_death.play()
                     self.game_over = True
                     self.save_progress()
                     return
@@ -2119,7 +2134,6 @@ class Game:
                     # Allow top-landing (player feet near block top)
                     if self.player.y + PLAYER_SIZE > b.y + 6:
                         self.spawn_death_particles()
-                        self.sfx_death.play()
                         self.game_over = True
                         self.save_progress()
                         return
@@ -2127,7 +2141,6 @@ class Game:
             for b in sblocks:
                 if pr.colliderect(b.get_rect()):
                     self.spawn_death_particles()
-                    self.sfx_death.play()
                     self.game_over = True
                     self.save_progress()
                     return
@@ -2135,7 +2148,6 @@ class Game:
             for b in sblocks:
                 if pr.colliderect(b.get_rect()):
                     self.spawn_death_particles()
-                    self.sfx_death.play()
                     self.game_over = True
                     self.save_progress()
                     return
@@ -2183,7 +2195,6 @@ class Game:
 
         if self.player.dead:
             self.spawn_death_particles()
-            self.sfx_death.play()
             self.game_over = True
             self.save_progress()
 
@@ -2257,6 +2268,9 @@ class Game:
         mc = mode_colors.get(self.player.mode, TEXT_COL)
         mi = self.font_xs.render(mode_name, True, mc)
         self.screen.blit(mi, (20, SCREEN_HEIGHT - 25))
+
+        mute_hint = self.font_xs.render("[M] " + ("UNMUTE" if self.muted else "MUTE"), True, (200, 80, 80) if self.muted else (100, 80, 130))
+        self.screen.blit(mute_hint, (SCREEN_WIDTH - mute_hint.get_width() - 20, SCREEN_HEIGHT - 25))
 
         prog = min(self.scroll / self.level_end, 1.0)
         bw, bh = 200, 8
